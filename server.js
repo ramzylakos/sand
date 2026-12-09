@@ -1,29 +1,24 @@
 'use strict';
 
-/*
- * Sand sandbox server.
- *
- * The simulation lives here, so everyone sees the same world. Browsers only
- * send what the player did (sand, a concrete block, where their cursor is)
- * and draw what the server sends back.
- *
- * Messages
- *   server -> client
- *     init      { id, cols, rows, block, grid, wind, players }   on connect
- *     joined    { id, name, color }                              someone entered a name
- *     left      id                                               someone left
- *     cursors   [[id, x*4, y*4, tool], ...]                      x < 0 = cursor hidden
- *     delta     Uint32Array bytes: (cellIndex << 3) | cellState, per changed cell
- *     snapshot  full grid bytes (sent instead of a delta when most cells changed)
- *     wind      { active, dir, remainingMs }
- *     full      the server is at MAX_PLAYERS (then the connection is closed)
- *   client -> server
- *     join      { name }
- *     cursor    [x*4, y*4, tool]          x < 0 = hidden
- *     sand      [col, row, col, row, ...]  (up to 64 points)
- *     concrete  [col, row]                 (top-left cell of the block)
- *     admin:reset  (key, ack)              wipes the world if key === ADMIN_KEY
- */
+// Sandbox server. The simulation runs here so everybody sees the same world.
+// Browsers only send what the player did and draw what we send back.
+//
+// server -> client
+//   init      { id, cols, rows, block, grid, wind, players }   on connect
+//   joined    { id, name, color }
+//   left      id
+//   cursors   [[id, x*4, y*4, tool], ...]    x < 0 means hidden
+//   delta     changed cells, one uint32 each: (index << 3) | state
+//   snapshot  the whole grid (used instead of a delta when most of it changed)
+//   wind      { active, dir, remainingMs }
+//   full      at MAX_PLAYERS, connection gets closed right after
+//
+// client -> server
+//   join      { name }
+//   cursor    [x*4, y*4, tool]
+//   sand      [col, row, col, row, ...]    up to 64 points
+//   concrete  [col, row]                   top-left cell of the block
+//   admin:reset  (key, ack)                wipes the world if key matches ADMIN_KEY
 
 const path = require('path');
 const http = require('http');
@@ -33,42 +28,41 @@ const express = require('express');
 const { Server } = require('socket.io');
 const { World } = require('./simulation');
 
-// ---------- Settings (override with environment variables) ----------
+// settings, all overridable with env vars
 function intEnv(name, fallback, min, max) {
   const n = parseInt(process.env[name], 10);
   return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
 }
 
 const PORT = intEnv('PORT', 3000, 1, 65535);
-const COLS = intEnv('WORLD_COLS', 1600, 100, 4000);   // world width in cells
-const ROWS = intEnv('WORLD_ROWS', 160, 20, 400);      // world height in cells
-const BLOCK = 2;                                       // concrete block size in cells
+const COLS = intEnv('WORLD_COLS', 1600, 100, 4000);
+const ROWS = intEnv('WORLD_ROWS', 160, 20, 400);
+const BLOCK = 2;
 const WIND_EVERY_MS = intEnv('WIND_EVERY_SECONDS', 120, 0, 86400) * 1000;   // 0 = never
 const MAX_PLAYERS = intEnv('MAX_PLAYERS', 0, 0, 100000);                    // 0 = no limit
-const ADMIN_KEY = process.env.ADMIN_KEY || '';          // empty = admin reset disabled
+const ADMIN_KEY = process.env.ADMIN_KEY || '';                              // empty = reset is off
 
-const SIM_HZ = 60;         // simulation ticks per second
-const BROADCAST_HZ = 30;   // how often world changes are sent to players
-const CURSOR_HZ = 15;      // how often cursor positions are sent to players
+const SIM_HZ = 60;
+const BROADCAST_HZ = 30;   // world changes
+const CURSOR_HZ = 15;
 const STEP_MS = 1000 / SIM_HZ;
 const BROADCAST_MS = 1000 / BROADCAST_HZ;
 const CURSOR_MS = 1000 / CURSOR_HZ;
 
-// ---------- World ----------
-// Simulation time only moves while someone is connected, so the wind timer
-// pauses together with the world.
+// sim time only moves while somebody is connected, so the wind timer
+// pauses along with everything else
 let simTime = 0;
 const world = new World({ cols: COLS, rows: ROWS, block: BLOCK, windEveryMs: WIND_EVERY_MS }, simTime);
 
-// The grid exactly as the clients last saw it. New players are sent this (not
-// the live grid) so the next delta lines up with what they have.
+// the grid as the clients last saw it. new players get this copy rather than
+// the live grid so the next delta lines up with what they have.
 const sent = new Uint8Array(COLS * ROWS);
 const scratch = new Uint32Array(COLS * ROWS);
 let lastWindRev = world.windRev;
 
-// ---------- Players ----------
+// players
 const players = new Map();       // socket.id -> { id, name, color, joined, x, y, tool }
-const dirtyCursors = new Set();  // players whose cursor moved since the last cursor broadcast
+const dirtyCursors = new Set();  // moved since the last cursor broadcast
 let nextPlayerId = 1;
 
 function hslToHex(h, s, l) {
@@ -81,10 +75,10 @@ function hslToHex(h, s, l) {
   return `#${hex(f(0))}${hex(f(8))}${hex(f(4))}`;
 }
 
-// Spread colors around the wheel so neighbours in join order look different.
+// golden angle steps, so people who join one after another get different colors
 const colorFor = (id) => hslToHex((id * 137.508) % 360, 80, 58);
 
-// Control characters, zero-width and bidirectional-override characters.
+// control chars, zero-width stuff and text direction overrides
 const BAD_NAME_CHARS = new RegExp(
   '[\\u0000-\\u001f\\u007f-\\u009f\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u206f\\ufeff]',
   'g'
@@ -105,14 +99,14 @@ const roster = () =>
     .filter((p) => p.joined)
     .map((p) => ({ id: p.id, name: p.name, color: p.color, x: p.x, y: p.y, tool: p.tool }));
 
-// Constant-time key comparison (hash first so the lengths always match).
+// hash both first so the buffers are always the same length
 function keyMatches(given, expected) {
   const a = crypto.createHash('sha256').update(String(given)).digest();
   const b = crypto.createHash('sha256').update(String(expected)).digest();
   return crypto.timingSafeEqual(a, b);
 }
 
-// ---------- HTTP ----------
+// http
 const app = express();
 app.disable('x-powered-by');
 app.get('/health', (req, res) => res.type('text').send('ok'));
@@ -131,7 +125,7 @@ const io = new Server(server, {
 
 const playerCount = () => io.of('/').sockets.size;
 
-// ---------- Rate limiting ----------
+// simple token bucket, one per socket per message type
 class Bucket {
   constructor(ratePerSec, burst) {
     this.rate = ratePerSec;
@@ -149,7 +143,6 @@ class Bucket {
   }
 }
 
-// ---------- Sockets ----------
 io.on('connection', (socket) => {
   if (MAX_PLAYERS > 0 && playerCount() > MAX_PLAYERS) {
     socket.emit('full');
@@ -160,10 +153,10 @@ io.on('connection', (socket) => {
   const me = { id: nextPlayerId++, name: '', color: '', joined: false, x: -1, y: -1, tool: 0 };
   players.set(socket.id, me);
 
-  const sandLimit = new Bucket(240, 480);     // brush points per second
-  const concreteLimit = new Bucket(10, 10);   // blocks per second
-  const cursorLimit = new Bucket(40, 40);     // cursor updates per second
-  const adminLimit = new Bucket(5 / 60, 5);   // admin attempts: 5, then one per 12 seconds
+  const sandLimit = new Bucket(240, 480);     // points per second
+  const concreteLimit = new Bucket(10, 10);
+  const cursorLimit = new Bucket(40, 40);
+  const adminLimit = new Bucket(5 / 60, 5);   // 5 tries, then one every 12s
 
   socket.emit('init', {
     id: me.id,
@@ -207,7 +200,7 @@ io.on('connection', (socket) => {
       const c = pts[k];
       const r = pts[k + 1];
       if (!Number.isInteger(c) || !Number.isInteger(r)) continue;
-      if (c < -1 || c > COLS || r < -1 || r > ROWS) continue;
+      if (c < 0 || c >= COLS || r < -1 || r > ROWS) continue;
       world.addSand(c, r);
     }
   });
@@ -216,6 +209,7 @@ io.on('connection', (socket) => {
     if (!me.joined || !Array.isArray(pos) || pos.length !== 2) return;
     const [c, r] = pos;
     if (!Number.isInteger(c) || !Number.isInteger(r)) return;
+    if (c < 0 || c >= COLS) return;
     if (!concreteLimit.take()) return;
     world.placeConcrete(c, r);
   });
@@ -237,10 +231,10 @@ io.on('connection', (socket) => {
   });
 });
 
-// ---------- Broadcasting ----------
+// send whatever changed since last time
 function broadcast() {
   const g = world.grid;
-  if (Buffer.compare(g, sent) === 0) return;   // nothing changed (fast native compare)
+  if (Buffer.compare(g, sent) === 0) return;   // memcmp, basically free
 
   let n = 0;
   for (let i = 0; i < g.length; i++) {
@@ -253,7 +247,7 @@ function broadcast() {
   if (n === 0 || playerCount() === 0) return;
 
   if (n > g.length / 4) {
-    // Most of the world changed; a full snapshot is smaller than the delta.
+    // so much changed that the whole grid is smaller than the delta
     io.emit('snapshot', Buffer.from(sent));
   } else {
     io.emit('delta', Buffer.from(new Uint32Array(scratch.subarray(0, n)).buffer));
@@ -268,7 +262,7 @@ function broadcastCursors() {
   io.emit('cursors', out);
 }
 
-// ---------- Main loop ----------
+// main loop
 let last = performance.now();
 let acc = 0;
 let lastBroadcast = last;
@@ -280,13 +274,13 @@ setInterval(() => {
     const dt = now - last;
     last = now;
 
-    // Nobody here: freeze the world (and its clock) and don't burn CPU.
+    // empty server: freeze the world and don't use any cpu
     if (playerCount() === 0) {
       acc = 0;
       return;
     }
 
-    acc = Math.min(acc + dt, STEP_MS * 5);   // don't try to catch up after a stall
+    acc = Math.min(acc + dt, STEP_MS * 5);   // after a stall, don't try to catch up
     while (acc >= STEP_MS) {
       simTime += STEP_MS;
       world.step(simTime);
@@ -312,13 +306,12 @@ setInterval(() => {
   }
 }, 8);
 
-// ---------- Start / stop ----------
 server.listen(PORT, '0.0.0.0', () => {
   console.log(
-    `Sand sandbox listening on port ${PORT} (world ${COLS}x${ROWS} cells, ` +
+    `Sandbox listening on port ${PORT} (world ${COLS}x${ROWS}, ` +
     `wind every ${WIND_EVERY_MS / 1000}s, ` +
     `${MAX_PLAYERS > 0 ? 'max ' + MAX_PLAYERS + ' players' : 'no player limit'}, ` +
-    `admin reset ${ADMIN_KEY ? 'enabled' : 'disabled (set ADMIN_KEY)'})`
+    `admin reset ${ADMIN_KEY ? 'on' : 'off, set ADMIN_KEY to enable'})`
   );
 });
 

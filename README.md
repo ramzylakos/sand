@@ -1,6 +1,6 @@
-# Sand Sandbox (multiplayer)
+# Sandbox (multiplayer)
 
-A shared falling-sand world. Everyone drops sand or concrete blocks into the same world and sees each other's cursors. Each person picks their own tool.
+A shared falling-sand world. Everyone drops sand or concrete blocks into the same world and sees each other's cursors. Each person picks their own tool. The world loops around left to right, so you can keep scrolling in one direction forever.
 
 The simulation runs on the Node server; browsers send what you did and draw what comes back (Socket.IO).
 
@@ -21,7 +21,7 @@ Open http://localhost:3000 in two or more tabs. To try the admin reset locally: 
 - **Concrete**: click to drop a 2x2 block (a faint outline shows where).
 - **Spacebar**: drops the selected tool at your cursor. Sand pours while you hold it; concrete drops one block per press.
 - **Wind**: blows by itself every 2 minutes for 30 seconds (it can swing around mid-gust). A "WIND" line appears under the buttons while it's blowing.
-- **Pan** the world: arrow keys (or A/D), mouse wheel, or right-mouse drag. The bar at the bottom shows where you and others are.
+- **Pan** the world: arrow keys (or A/D), mouse wheel, or right-mouse drag. It never ends, it wraps back around (sand, wind and concrete cross the seam too). The bar at the bottom shows where you and others are.
 
 ## Resetting the world (admin)
 

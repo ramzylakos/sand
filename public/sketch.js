@@ -1,29 +1,24 @@
-/*
- * Browser side. The world is simulated on the server; this file only
- *   - draws the part of the world you're looking at (and everyone's cursors),
- *   - sends what you do (sand, concrete, where your cursor is),
- *   - applies the changes the server sends back.
- *
- * Which tool you have selected (sand / concrete) is local to your browser, so
- * everyone can pick their own.
- *
- * Controls: click/drag or hold SPACE to drop the selected tool at your cursor.
- * Pan with arrow keys (or A/D), the mouse wheel, or a right-mouse drag.
- * Admin: Alt+Shift+R asks for the admin key and resets the world.
- */
+// Browser side. The world is simulated on the server. This file draws it,
+// sends what you do, and applies the changes that come back.
+//
+// Your tool (sand or concrete) only lives here, so everyone picks their own.
+//
+// click or hold space to drop your tool at the cursor
+// pan with arrows / A D / mouse wheel / right-drag. the world loops around.
+// Alt+Shift+R asks for the admin key and resets the world
 
-let w = 5;                         // screen pixels per grid cell (chosen so the full height fits)
-const PAN_SPEED = 4;               // cells per frame while an arrow key is held
+let w = 5;                         // pixels per cell, set in computeLayout
+const PAN_SPEED = 4;               // cells per frame with an arrow key held
 
-// Filled in when the server says hello
+// these come from the server
 let cols = 0, rows = 0, BLOCK = 2;
-let grid = null;                   // Uint8Array, index = row * cols + col
+let grid = null;                   // row * cols + col
 
-// View
-let cam = 0;                       // left edge of the screen, in cells (can be fractional)
-let visCols = 0;                   // how many columns fit on screen
-let offY = 0;                      // where the world's top edge sits on screen (world is bottom-aligned)
-let img = null;                    // visCols x rows, redrawn every frame
+// view
+let cam = 0;                       // world column at the left edge of the screen, 0 to cols
+let visCols = 0;                   // columns that fit on screen
+let offY = 0;                      // screen y of the top of the world (it sits at the bottom of the window)
+let img = null;
 
 const bg = [107, 143, 171];
 const palette = [
@@ -37,36 +32,35 @@ const concreteColors = [
   [227, 227, 214]
 ];
 
-// Connection and identity
+// connection and who's here
 let socket = null;
 let connected = false;
-let ready = false;                 // true once the first 'init' has arrived
+let ready = false;                 // got the first 'init'
 let serverFull = false;
-let joined = false;                // true once you've entered a name
+let joined = false;                // typed a name
 let myId = null;
 let myName = '';
 let myColor = '#ffffff';
-const others = new Map();          // id -> { name, color, x, y, tool }  (x < 0 = cursor hidden)
+const others = new Map();          // id -> { name, color, x, y, tool }, x < 0 = hidden
 
-// Input
-let pendingSand = [];              // [col, row, col, row, ...] waiting to be sent
-let pouring = false;               // left mouse held down with the sand tool
+// input
+let pendingSand = [];              // [col, row, col, row, ...]
+let pouring = false;               // left button down with the sand tool
 let spaceHeld = false;
-let lastPour = null;               // last cell sand was poured at (to fill gaps while dragging)
-let mouseOut = false;              // mouse has left the window
-let lastQx = null, lastQy = null, lastQt = null;   // last cursor position sent
+let lastPour = null;
+let mouseOut = false;              // mouse left the window
+let lastQx = null, lastQy = null, lastQt = null;   // last cursor we sent
 
-// ---------- Tool state ----------
-let tool = 'sand';                 // 'sand' | 'concrete'
+// tools
+let tool = 'sand';
 let toolbar, sandBtn, concreteBtn, infoLabel;
 let sandIcon, concreteIcon;
-let uiHover = false;               // true while the mouse is over any UI button
+let uiHover = false;               // mouse is over a button
 let lastInfo = '';
 
-// ---------- Wind state (mirrors the server) ----------
 let wind = { active: false, dir: 1, remainingMs: 0, at: 0 };
 
-// ---------- Pixel-art icons (12x12) ----------
+// 12x12 icons
 const SAND_ICON = [
   '............',
   '............',
@@ -109,7 +103,7 @@ const CONCRETE_ICON_COLORS = {
   d: [112, 112, 112]
 };
 
-// Cursor arrow (o = outline, c = player color)
+// cursor arrow, o = outline, c = player color
 const ARROW = [
   'o.......',
   'oo......',
@@ -126,6 +120,15 @@ const ARROW = [
 ];
 const ARROW_SCALE = 2;
 const arrowCache = new Map();      // color -> canvas
+
+const mod = (a, n) => ((a % n) + n) % n;
+
+// shortest signed distance from b to a going around the world
+function circDelta(a, b) {
+  let d = mod(a - b, cols);
+  if (d > cols / 2) d -= cols;
+  return d;
+}
 
 function makeIcon(map, colors) {
   const cv = document.createElement('canvas');
@@ -163,9 +166,9 @@ function getArrow(color) {
   return cv;
 }
 
-// Keeps clicks on UI elements from also reaching the canvas handlers.
+// clicks on buttons shouldn't also hit the canvas
 function guardUI(el) {
-  el.attribute('tabindex', '-1');   // SPACE must never "press" a focused button
+  el.attribute('tabindex', '-1');   // otherwise space "clicks" whichever button has focus
   el.elt.addEventListener('mousedown', (e) => e.stopPropagation());
   el.elt.addEventListener('touchstart', (e) => e.stopPropagation(), { passive: true });
   el.elt.addEventListener('mouseenter', () => { uiHover = true; });
@@ -195,7 +198,7 @@ function styleToolButton(btn, iconUrl, selected) {
   btn.style('background-position', 'center 6px');
   btn.style('image-rendering', 'pixelated');
   btn.style('background-color', selected ? '#e8f1f7' : '#8fb0cb');
-  // Notched "pixel" border; gold when selected
+  // fake pixel border, gold when selected
   const bc = selected ? '#ffd34e' : '#1f2d3a';
   btn.style(
     'box-shadow',
@@ -209,7 +212,7 @@ function selectTool(name) {
   styleToolButton(concreteBtn, concreteIcon, tool === 'concrete');
 }
 
-// ---------- Name screen ----------
+// name screen
 function cleanName(raw) {
   const s = String(raw || '').replace(/\s+/g, ' ').trim().slice(0, 16).trim();
   return s || 'Guest';
@@ -225,22 +228,21 @@ function setupJoinScreen() {
   const form = document.getElementById('joinForm');
   const input = document.getElementById('nameInput');
 
-  try { input.value = localStorage.getItem('sandName') || ''; } catch (e) { /* storage blocked: fine */ }
+  try { input.value = localStorage.getItem('sandName') || ''; } catch (e) { /* storage blocked, no big deal */ }
   setTimeout(() => input.focus(), 50);
 
   form.addEventListener('submit', (e) => {
     e.preventDefault();
     const typed = input.value.trim();
     myName = cleanName(typed);
-    try { localStorage.setItem('sandName', typed); } catch (err) { /* ignore */ }
+    try { localStorage.setItem('sandName', typed); } catch (err) { /* same */ }
     joined = true;
     overlay.style.display = 'none';
     input.blur();
-    if (ready) socket.emit('join', { name: myName });   // otherwise sent as soon as 'init' arrives
+    if (ready) socket.emit('join', { name: myName });   // if init hasn't landed yet, it sends this
   });
 }
 
-// ---------- Setup ----------
 function setup() {
   pixelDensity(1);
   createCanvas(windowWidth, windowHeight);
@@ -278,12 +280,12 @@ function setup() {
   selectTool('sand');
   setupJoinScreen();
 
-  // Track the mouse leaving the window, and stuck keys/buttons when focus is lost.
+  // p5 doesn't tell us when the mouse leaves the page or the window loses focus
   window.addEventListener('mousemove', () => { mouseOut = false; });
   document.documentElement.addEventListener('mouseleave', () => { mouseOut = true; });
   window.addEventListener('blur', () => { pouring = false; spaceHeld = false; });
 
-  // Secret admin shortcut: Alt+Shift+R
+  // secret admin shortcut
   window.addEventListener('keydown', (e) => {
     if (e.altKey && e.shiftKey && e.code === 'KeyR') {
       e.preventDefault();
@@ -296,10 +298,10 @@ function setup() {
   setInterval(sendCursor, 66);
 }
 
-// ---------- Networking ----------
+// networking
 function toArrayBuffer(data) {
   if (data instanceof ArrayBuffer) return data;
-  // Typed array / Node-style Buffer: copy out exactly its bytes.
+  // typed array or Buffer, copy out just its own bytes
   return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
 }
 
@@ -329,7 +331,7 @@ function connect() {
     setJoinStatus('The server is full right now. Try again in a bit.');
   });
 
-  // Full state: sent on every (re)connect.
+  // everything we need, sent on every connect and reconnect
   socket.on('init', (d) => {
     cols = d.cols;
     rows = d.rows;
@@ -346,16 +348,14 @@ function connect() {
     noSmooth();
     const first = !ready;
     computeLayout();
-    if (first) cam = Math.max(0, (cols - visCols) / 2);   // start in the middle of the world
-    clampCam();
+    if (first) cam = mod((cols - visCols) / 2, cols);   // start in the middle
 
     applyWind(d.wind);
-    lastQx = null;                                         // make sure our cursor gets re-sent
+    lastQx = null;                                       // force a cursor update
     ready = true;
-    if (joined) socket.emit('join', { name: myName });     // reconnects keep your name
+    if (joined) socket.emit('join', { name: myName });   // keeps your name after a reconnect
   });
 
-  // Changed cells only.
   socket.on('delta', (buf) => {
     if (!grid) return;
     const u = new Uint32Array(toArrayBuffer(buf));
@@ -365,7 +365,6 @@ function connect() {
     }
   });
 
-  // Whole grid (the server sends this instead of a delta when most cells changed).
   socket.on('snapshot', (buf) => {
     if (!grid) return;
     grid.set(new Uint8Array(toArrayBuffer(buf)));
@@ -397,13 +396,13 @@ function connect() {
   });
 }
 
-// Runs every 33 ms: pours sand while you hold the mouse button or SPACE, and sends it.
+// every 33ms: pour while the button or space is held, then send what's queued
 function tickInput() {
   if (!ready || !joined) return;
 
   const pouringNow = tool === 'sand' && (pouring || spaceHeld) && mouseInCanvas() && !uiHover;
   if (pouringNow) {
-    queueSandTo(Math.floor(mouseX / w) + Math.floor(cam), Math.floor((mouseY - offY) / w));
+    queueSandTo(worldCol(mouseX), Math.floor((mouseY - offY) / w));
   } else {
     lastPour = null;
   }
@@ -414,7 +413,7 @@ function tickInput() {
 function flushSand() {
   if (!pendingSand.length) return;
   if (socket.connected) {
-    // Server accepts at most 64 points (128 numbers) per message.
+    // 64 points per message max
     for (let k = 0; k < pendingSand.length; k += 128) {
       socket.emit('sand', pendingSand.slice(k, k + 128));
     }
@@ -423,19 +422,19 @@ function flushSand() {
 }
 
 function pushPoint(c, r) {
-  if (c >= -1 && c <= cols && r >= -1 && r <= rows) pendingSand.push(c, r);
+  if (r >= -1 && r <= rows) pendingSand.push(c, r);
 }
 
-// Adds the current cell, plus a few cells in between if the mouse moved fast.
+// add this cell, plus a few between it and the last one if the mouse moved fast
 function queueSandTo(c, r) {
   if (lastPour) {
-    const dx = c - lastPour.c;
+    const dx = circDelta(c, lastPour.c);
     const dy = r - lastPour.r;
     const dist = Math.hypot(dx, dy);
     if (dist > 3 && dist <= 60) {
       const n = Math.min(4, Math.ceil(dist / 3));
       for (let k = 1; k < n; k++) {
-        pushPoint(lastPour.c + Math.round((dx * k) / n), lastPour.r + Math.round((dy * k) / n));
+        pushPoint(mod(lastPour.c + Math.round((dx * k) / n), cols), lastPour.r + Math.round((dy * k) / n));
       }
     }
   }
@@ -443,12 +442,12 @@ function queueSandTo(c, r) {
   lastPour = { c, r };
 }
 
-// Runs every 66 ms: tells everyone where your cursor is (only when it changed).
+// every 66ms: tell everyone where the cursor is, if it moved
 function sendCursor() {
   if (!ready || !joined || !socket.connected) return;
   let qx = -1, qy = -1;
   if (mouseInCanvas() && !uiHover) {
-    const x = Math.round((mouseX / w + Math.floor(cam)) * 4);
+    const x = mod(Math.round((mouseX / w + Math.floor(cam)) * 4), cols * 4);
     const y = Math.round(((mouseY - offY) / w) * 4);
     if (y >= 0 && y <= rows * 4) { qx = x; qy = y; }
   }
@@ -473,7 +472,6 @@ function adminReset() {
   });
 }
 
-// ---------- Wind status ----------
 function applyWind(s) {
   wind = { active: s.active, dir: s.dir, remainingMs: s.remainingMs, at: performance.now() };
 }
@@ -493,19 +491,20 @@ function refreshInfo() {
   }
 }
 
-// ---------- View ----------
-// Pick a cell size so the world's full height fits in the window, and
-// bottom-align the world so the ground is always visible.
+// view
+
+// pick a cell size so the whole height fits, and sit the world on the bottom
+// of the window so the ground is always in view
 function computeLayout() {
   w = constrain(Math.floor(height / rows), 2, 6);
   offY = height - rows * w;
-  visCols = Math.min(cols, Math.ceil(width / w));
+  visCols = Math.ceil(width / w);
   img = createImage(visCols, rows);
-  clampCam();
+  wrapCam();
 }
 
-function clampCam() {
-  cam = constrain(cam, 0, Math.max(0, cols - visCols));
+function wrapCam() {
+  cam = mod(cam, cols);
 }
 
 function windowResized() {
@@ -514,11 +513,15 @@ function windowResized() {
   if (ready) computeLayout();
 }
 
-// ---------- Concrete helpers ----------
-// Top-left cell of the block, centered on the mouse, in world coordinates.
+// world column under a screen x
+function worldCol(sx) {
+  return mod(Math.floor(sx / w) + Math.floor(cam), cols);
+}
+
+// top-left cell of the block, centered on the mouse
 function blockOrigin() {
   return {
-    c: constrain(round(mouseX / w) - 1 + Math.floor(cam), 0, cols - BLOCK),
+    c: mod(round(mouseX / w) - 1 + Math.floor(cam), cols),
     r: constrain(round((mouseY - offY) / w) - 1, 0, rows - BLOCK)
   };
 }
@@ -527,13 +530,13 @@ function mouseInCanvas() {
   return !mouseOut && mouseX >= 0 && mouseX < width && mouseY >= 0 && mouseY < height;
 }
 
-// ---------- Input ----------
+// input
 function mousePressed() {
   if (!ready || !joined || uiHover || mouseButton !== LEFT || !mouseInCanvas()) return;
   if (tool === 'sand') {
-    pouring = true;                              // the 33 ms tick keeps pouring while held
-    queueSandTo(Math.floor(mouseX / w) + Math.floor(cam), Math.floor((mouseY - offY) / w));
-    flushSand();                                 // drop sand right now, even for a very quick click
+    pouring = true;                  // tickInput keeps it going while held
+    queueSandTo(worldCol(mouseX), Math.floor((mouseY - offY) / w));
+    flushSand();                     // send now, a quick click can be over before the next tick
   } else {
     dropConcrete();
   }
@@ -547,7 +550,7 @@ function mouseDragged() {
   if (!ready || uiHover) return;
   if (mouseButton === RIGHT) {
     cam -= movedX / w;
-    clampCam();
+    wrapCam();
   }
 }
 
@@ -555,7 +558,7 @@ function mouseWheel(e) {
   if (!ready) return;
   const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
   cam += d / w;
-  clampCam();
+  wrapCam();
   return false;
 }
 
@@ -564,34 +567,40 @@ function isTyping(e) {
   return !!t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA');
 }
 
+function isTypingNow() {
+  const a = document.activeElement;
+  return !!a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA');
+}
+
 function keyPressed(e) {
   if (!joined || isTyping(e) || keyCode !== 32) return;
   if (!(e && e.repeat)) {
-    spaceHeld = true;                                  // sand: pours while held
-    if (tool === 'concrete' && mouseInCanvas() && !uiHover) dropConcrete();   // concrete: one per press
+    spaceHeld = true;   // sand keeps pouring while it's held
+    if (tool === 'concrete' && mouseInCanvas() && !uiHover) dropConcrete();   // concrete is one per press
   }
-  return false;                                        // don't scroll the page
+  return false;         // no page scroll
 }
 
 function keyReleased() {
   if (keyCode === 32) spaceHeld = false;
 }
 
-// ---------- Drawing ----------
+// drawing
 function renderWorld() {
   const c0 = Math.floor(cam);
   img.loadPixels();
   const px = img.pixels;
   let p = 0;
   for (let j = 0; j < rows; j++) {
-    const rowStart = j * cols + c0;
+    const rowStart = j * cols;
     for (let i = 0; i < visCols; i++, p += 4) {
-      const s = grid[rowStart + i];
+      const col = (c0 + i) % cols;
+      const s = grid[rowStart + col];
       let c;
       if (s === 0) {
         c = bg;
       } else if (s === CONCRETE) {
-        c = concreteColors[((c0 + i) + j) & 1];
+        c = concreteColors[(col + j) & 1];
       } else {
         c = palette[s - 1];
       }
@@ -615,7 +624,7 @@ function drawStatus(msg) {
   text(msg, width / 2, height / 2);
 }
 
-// A name label in the player's color.
+// name label in the player's color
 function drawTag(name, color, x, y) {
   const ctx = drawingContext;
   ctx.save();
@@ -640,19 +649,22 @@ function drawCursors() {
 
   for (const o of others.values()) {
     if (o.x < 0) continue;
-    const sx = (o.x - c0) * w;
+
+    // cells from the left edge of the screen. the world loops, so a cursor
+    // just left of the screen can show up as a big number here.
+    let d = mod(o.x - c0, cols);
+    if (d * w > width + 80) d -= cols;
+    const sx = d * w;
     const sy = o.y * w + offY;
     if (sx < -80 || sx > width + 80 || sy < -40 || sy > height + 40) continue;
 
     if (o.tool === 1) {
-      // They're holding concrete: show the block they're about to drop.
-      const bc = Math.round(o.x) - 1;
-      const br = Math.round(o.y) - 1;
+      // holding concrete, show where the block would land
       push();
       strokeWeight(1);
       stroke(o.color);
       fill(150, 150, 150, 50);
-      rect((bc - c0) * w + 0.5, br * w + offY + 0.5, BLOCK * w - 1, BLOCK * w - 1);
+      rect((Math.round(d) - 1) * w + 0.5, (Math.round(o.y) - 1) * w + offY + 0.5, BLOCK * w - 1, BLOCK * w - 1);
       pop();
     }
 
@@ -662,9 +674,29 @@ function drawCursors() {
     drawTag(o.name, o.color, sx + 14, sy + 26);
   }
 
-  // Your own name, next to your own (system) cursor.
+  // your own name next to your own cursor
   if (joined && mouseInCanvas() && !uiHover) {
     drawTag(myName, myColor, mouseX + 14, mouseY + 26);
+  }
+}
+
+// strip along the bottom: where you are, and where everybody else is
+function drawMiniMap() {
+  const y = height - 6;
+  noStroke();
+  fill(0, 0, 0, 70);
+  rect(0, y, width, 6);
+
+  fill(255, 255, 255, 180);
+  const tw = Math.min(width, (visCols / cols) * width);
+  const tx = (cam / cols) * width;
+  rect(tx, y, tw, 6);
+  if (tx + tw > width) rect(tx - width, y, tw, 6);   // wraps past the right end
+
+  for (const o of others.values()) {
+    if (o.x < 0) continue;
+    fill(o.color);
+    rect(constrain((o.x / cols) * width - 2, 0, width - 4), y, 4, 6);
   }
 }
 
@@ -676,41 +708,27 @@ function draw() {
     return;
   }
 
-  // Keyboard panning
   if (!isTypingNow()) {
     if (keyIsDown(LEFT_ARROW) || keyIsDown(65)) cam -= PAN_SPEED;
     if (keyIsDown(RIGHT_ARROW) || keyIsDown(68)) cam += PAN_SPEED;
-    clampCam();
+    wrapCam();
   }
 
   renderWorld();
   drawCursors();
 
-  // Faint placement preview for the concrete block
+  // faint outline of the block you're about to drop
   if (joined && tool === 'concrete' && !uiHover && mouseInCanvas()) {
-    const { c, r } = blockOrigin();
+    const { r } = blockOrigin();
     push();
     strokeWeight(1);
     stroke(255, 255, 255, 140);
     fill(150, 150, 150, 60);
-    rect((c - Math.floor(cam)) * w + 0.5, r * w + offY + 0.5, BLOCK * w - 1, BLOCK * w - 1);
+    rect((round(mouseX / w) - 1) * w + 0.5, r * w + offY + 0.5, BLOCK * w - 1, BLOCK * w - 1);
     pop();
   }
 
-  // Where you (and everyone else) are in the world
-  if (cols > visCols) {
-    noStroke();
-    fill(0, 0, 0, 70);
-    rect(0, height - 6, width, 6);
-    fill(255, 255, 255, 180);
-    rect((cam / cols) * width, height - 6, (visCols / cols) * width, 6);
-    for (const o of others.values()) {
-      if (o.x < 0) continue;
-      fill(o.color);
-      rect(constrain((o.x / cols) * width - 2, 0, width - 4), height - 6, 4, 6);
-    }
-  }
-
+  drawMiniMap();
   refreshInfo();
 
   if (!connected) {
@@ -719,9 +737,4 @@ function draw() {
     rect(0, 0, width, height);
     drawStatus('RECONNECTING...');
   }
-}
-
-function isTypingNow() {
-  const a = document.activeElement;
-  return !!a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA');
 }

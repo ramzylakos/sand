@@ -1,33 +1,25 @@
 'use strict';
 
-/*
- * The whole sandbox simulation, with no networking in it.
- *
- * Cell states in `grid`:
- *   0      empty
- *   1..3   sand (three shades)
- *   4      concrete (always part of a BLOCK x BLOCK block)
- *
- * Every function that depends on time takes `now` in milliseconds so the
- * server decides what "now" means (and tests can fake it).
- */
+// sand, concrete and wind. no networking in here, server.js does that.
+//
+// cell values: 0 empty, 1-3 sand (three shades), 4 concrete
+// the world wraps left to right. the ground is solid, the sky is open.
+// anything that needs "now" takes it as an argument so the server owns the clock.
 
 const SAND_SHADES = 3;
 const CONCRETE = 4;
 
-// ---------- Wind settings ----------
-const WIND_DURATION = 30000;   // ms the wind lasts
-const WIND_RAMP_UP = 2000;     // ms to build up to full strength
-const WIND_RAMP_DOWN = 4000;   // ms to die down at the end
+// wind
+const WIND_DURATION = 30000;   // ms
+const WIND_RAMP_UP = 2000;
+const WIND_RAMP_DOWN = 4000;
 
-// Every WIND_DIR_CHECK_INTERVAL ms there's a WIND_DIR_FLIP_CHANCE chance the
-// wind swings around: it dies down, reverses, and builds back up over
-// WIND_TURN_TIME ms.
+// every 5s there's a chance the wind turns around: it dies down, flips, builds back up
 const WIND_DIR_CHECK_INTERVAL = 5000;
 const WIND_DIR_FLIP_CHANCE = 0.35;
 const WIND_TURN_TIME = 1600;
 
-// ---------- Smooth 1D noise (stands in for p5's noise()) ----------
+// cheap smooth noise, stands in for p5's noise()
 function hash01(i) {
   let x = Math.imul(i ^ 0x9e3779b9, 0x85ebca6b);
   x ^= x >>> 13;
@@ -52,29 +44,36 @@ class World {
     this.block = block;
     this.fallSpeed = fallSpeed;
     this.maxBlocks = maxBlocks;
-    this.windEveryMs = windEveryMs;   // a gust starts this often (0 = no wind)
+    this.windEveryMs = windEveryMs;   // 0 = no wind
 
-    this.grid = new Uint8Array(cols * rows);   // index = row * cols + col
-    this.topRow = rows;     // no cell above this row is occupied (rows = world is empty); lets us skip empty sky
+    this.grid = new Uint8Array(cols * rows);   // row * cols + col
+
+    // nothing is occupied above this row, so the passes can skip the empty sky.
+    // it only ever goes stale on the high side, recomputeTop() fixes that.
+    this.topRow = rows;
     this.stepCount = 0;
 
-    this.blocks = [];       // every concrete block: { id, c, r } (top-left cell)
+    this.blocks = [];       // { id, c, r }, c/r = top-left cell
     this.nextBlockId = 1;
 
     this.wind = {
       active: false,
       start: 0,
-      dir: 1,               // +1 = blowing right, -1 = blowing left
+      dir: 1,               // 1 = blowing right, -1 = left
       nextDirCheck: 0,
-      turnStart: 0,         // start of an in-progress turn (0 = not turning)
+      turnStart: 0,         // 0 = not turning
       turnFlipped: false,
       nextAutoAt: 0
     };
-    this.windRev = 0;       // bumps whenever something a client displays changes
+    this.windRev = 0;       // goes up whenever the wind state changes, so the server knows to tell clients
     this.scheduleNextWind(now);
   }
 
-  // Wipe everything: sand, concrete and wind. The gust timer starts over.
+  wrapCol(c) {
+    return ((c % this.cols) + this.cols) % this.cols;
+  }
+
+  // wipes everything, wind included. the gust timer starts over.
   reset(now) {
     this.grid.fill(0);
     this.blocks = [];
@@ -87,19 +86,17 @@ class World {
     this.scheduleNextWind(now);
   }
 
-  // ===================== Player actions =====================
+  // player actions
 
-  // Sand brush: 3x3 around (col, row), each cell filled with 75% chance.
-  // Never overwrites concrete.
+  // 3x3 brush, each cell filled 75% of the time. doesn't touch concrete.
   addSand(col, row) {
-    const { cols, rows, grid } = this;
+    const { rows, grid } = this;
     for (let i = -1; i <= 1; i++) {
       for (let j = -1; j <= 1; j++) {
         if (Math.random() >= 0.75) continue;
-        const c = col + i;
         const r = row + j;
-        if (c < 0 || c >= cols || r < 0 || r >= rows) continue;
-        const idx = r * cols + c;
+        if (r < 0 || r >= rows) continue;
+        const idx = r * this.cols + this.wrapCol(col + i);
         if (grid[idx] === CONCRETE) continue;
         grid[idx] = 1 + Math.floor(Math.random() * SAND_SHADES);
         if (r < this.topRow) this.topRow = r;
@@ -107,16 +104,18 @@ class World {
     }
   }
 
-  // Drop a BLOCK x BLOCK concrete block with its top-left cell at (c, r).
-  // No placement rules: it overwrites sand and replaces any block it overlaps.
+  // drop a block with its top-left corner at (c, r). no rules: it overwrites
+  // sand and replaces any block it overlaps.
   placeConcrete(c, r) {
     const B = this.block;
-    c = clamp(c, 0, this.cols - B);
+    c = this.wrapCol(c);
     r = clamp(r, 0, this.rows - B);
 
     for (let k = this.blocks.length - 1; k >= 0; k--) {
       const b = this.blocks[k];
-      if (Math.abs(b.c - c) < B && Math.abs(b.r - r) < B) {
+      let dc = Math.abs(b.c - c);
+      dc = Math.min(dc, this.cols - dc);   // shortest way around the world
+      if (dc < B && Math.abs(b.r - r) < B) {
         this.setBlockCells(b, 0);
         this.blocks.splice(k, 1);
       }
@@ -127,7 +126,7 @@ class World {
     this.blocks.push(nb);
     if (r < this.topRow) this.topRow = r;
 
-    // Safety valve so the world can't grow without limit: drop the oldest.
+    // keep the block list from growing forever, oldest goes first
     if (this.blocks.length > this.maxBlocks) {
       let oldest = 0;
       for (let k = 1; k < this.blocks.length; k++) {
@@ -142,12 +141,12 @@ class World {
     const { cols, grid, block } = this;
     for (let dj = 0; dj < block; dj++) {
       for (let di = 0; di < block; di++) {
-        grid[(b.r + dj) * cols + b.c + di] = state;
+        grid[(b.r + dj) * cols + this.wrapCol(b.c + di)] = state;
       }
     }
   }
 
-  // ===================== Wind control =====================
+  // wind
 
   startWind(now) {
     const w = this.wind;
@@ -158,7 +157,7 @@ class World {
     w.dir = Math.random() < 0.5 ? -1 : 1;
     w.nextDirCheck = now + WIND_DIR_CHECK_INTERVAL;
     this.windRev++;
-    this.scheduleNextWind(now);   // gusts are spaced start-to-start
+    this.scheduleNextWind(now);   // gusts are spaced start to start
   }
 
   endWind() {
@@ -172,7 +171,7 @@ class World {
     this.wind.nextAutoAt = this.windEveryMs > 0 ? now + this.windEveryMs : Infinity;
   }
 
-  // What clients need in order to show the wind status.
+  // what the clients need to show the wind status
   windPublic(now) {
     const w = this.wind;
     return {
@@ -182,8 +181,8 @@ class World {
     };
   }
 
-  // Rolls for a direction change every few seconds. Returns a 0..1 multiplier:
-  // 1 normally, dipping to 0 at the moment the wind swings around.
+  // rolls for a direction change now and then. gives back a 0-1 multiplier,
+  // 1 normally and 0 right at the moment the wind swings around.
   windTurnFactor(now) {
     const w = this.wind;
     if (!w.turnStart && now >= w.nextDirCheck) {
@@ -208,7 +207,7 @@ class World {
     return Math.abs(2 * p - 1);
   }
 
-  // Returns 0..1. Ramps up, ramps down, and gusts a little in between.
+  // 0-1: ramps up, ramps down, and gusts a bit in between
   windStrength(now) {
     const w = this.wind;
     if (!w.active) return 0;
@@ -224,9 +223,9 @@ class World {
     return Math.min(ramp, fade, turn) * gust;
   }
 
-  // ===================== Simulation =====================
+  // simulation
 
-  // Advance the world by one tick (the original sketch ran one per frame).
+  // one tick (the server runs 60 of these a second)
   step(now) {
     if (!this.wind.active && now >= this.wind.nextAutoAt) {
       this.startWind(now);
@@ -238,8 +237,7 @@ class World {
     this.gravityPass();
   }
 
-  // topRow only ever drifts too high (never too low), so now and then walk it
-  // down past rows that have emptied out.
+  // walk topRow down past rows that have emptied out
   recomputeTop() {
     const { cols, rows, grid } = this;
     let j = Math.min(this.topRow, rows);
@@ -258,14 +256,14 @@ class World {
   windPass(strength) {
     const { cols, rows, grid } = this;
     const dir = this.wind.dir;
-    const pMove = 0.9 * strength;     // chance an exposed grain gets pushed
-    const pLift = 0.15 * strength;    // chance a pushed grain also hops up
-    const pExtra = 0.7 * strength;    // chance of an extra cell of travel
+    const pMove = 0.9 * strength;     // exposed grain gets pushed
+    const pLift = 0.15 * strength;    // pushed grain hops up a row
+    const pExtra = 0.7 * strength;    // pushed grain goes another cell
 
-    // Scan columns against the wind direction. A grain that moves downwind
-    // lands in a column we've already handled, so it can't be moved twice.
-    // Rows go top-down, so a grain that hops up also lands in a row that's
-    // already been handled.
+    // scan columns against the wind so a grain that moves downwind lands in a
+    // column we already did and can't be moved twice. rows go top down for the
+    // same reason with the hop. at the seam a grain can get moved twice, which
+    // nobody will ever notice.
     const iStart = dir > 0 ? cols - 1 : 0;
     const iEnd = dir > 0 ? -1 : cols;
     const iStep = -dir;
@@ -275,10 +273,9 @@ class World {
         const idx = j * cols + i;
         const state = grid[idx];
         if (state === 0) continue;
-        if (state === CONCRETE) continue;   // concrete ignores the wind
+        if (state === CONCRETE) continue;   // wind doesn't move concrete
 
-        // Only surface grains get blown; buried ones (or ones under concrete)
-        // are sheltered.
+        // only grains with open air above get blown, buried ones are sheltered
         if (j > 0 && grid[idx - cols] !== 0) continue;
         if (Math.random() >= pMove) continue;
 
@@ -288,8 +285,9 @@ class World {
         while (steps < 3 && Math.random() < pExtra) steps++;
 
         for (let s = 0; s < steps; s++) {
-          const ni = ci + dir;
-          if (ni < 0 || ni >= cols) break;
+          let ni = ci + dir;
+          if (ni < 0) ni = cols - 1;
+          else if (ni >= cols) ni = 0;
           const nj = (cj > 0 && Math.random() < pLift) ? cj - 1 : cj;
           if (grid[nj * cols + ni] !== 0) break;
           ci = ni;
@@ -307,45 +305,51 @@ class World {
 
   gravityPass() {
     const { cols, rows, grid } = this;
-    // Bottom-up, in place: no second buffer, no lost or duplicated grains.
+    // bottom up and in place, so a grain only falls once per tick
     for (let j = rows - 2; j >= Math.max(0, this.topRow); j--) {
       const rowStart = j * cols;
+      const belowStart = rowStart + cols;
       for (let i = 0; i < cols; i++) {
-        const idx = rowStart + i;
-        const state = grid[idx];
-        if (state === 0 || state === CONCRETE) continue;   // blocks fall in updateBlocks()
+        const state = grid[rowStart + i];
+        if (state === 0 || state === CONCRETE) continue;   // blocks fall in updateBlocks
 
-        const below = idx + cols;
-        if (grid[below] === 0) {
-          grid[below] = state;
-          grid[idx] = 0;
+        if (grid[belowStart + i] === 0) {
+          grid[belowStart + i] = state;
+          grid[rowStart + i] = 0;
           continue;
         }
 
-        const dir = Math.random() < 0.5 ? -1 : 1;
-        if (i + dir >= 0 && i + dir < cols && grid[below + dir] === 0) {
-          grid[below + dir] = state;
-          grid[idx] = 0;
-        } else if (i - dir >= 0 && i - dir < cols && grid[below - dir] === 0) {
-          grid[below - dir] = state;
-          grid[idx] = 0;
+        // blocked, try sliding down a diagonal. pick a side at random first.
+        const d = Math.random() < 0.5 ? -1 : 1;
+        let a = i + d;
+        if (a < 0) a = cols - 1;
+        else if (a >= cols) a = 0;
+        let b = i - d;
+        if (b < 0) b = cols - 1;
+        else if (b >= cols) b = 0;
+
+        if (grid[belowStart + a] === 0) {
+          grid[belowStart + a] = state;
+          grid[rowStart + i] = 0;
+        } else if (grid[belowStart + b] === 0) {
+          grid[belowStart + b] = state;
+          grid[rowStart + i] = 0;
         }
       }
     }
   }
 
-  // Blocks fall as a rigid BLOCK x BLOCK unit whenever the cells under them
-  // are empty.
+  // a block falls as one piece when everything under it is empty
   updateBlocks() {
     const { cols, rows, grid, block } = this;
-    this.blocks.sort((a, b) => b.r - a.r);   // lowest first so stacks fall together
+    this.blocks.sort((a, b) => b.r - a.r);   // lowest first so stacks drop together
     for (const b of this.blocks) {
       for (let step = 0; step < this.fallSpeed; step++) {
         const belowRow = b.r + block;
         if (belowRow >= rows) break;
         let free = true;
         for (let di = 0; di < block; di++) {
-          if (grid[belowRow * cols + b.c + di] !== 0) { free = false; break; }
+          if (grid[belowRow * cols + this.wrapCol(b.c + di)] !== 0) { free = false; break; }
         }
         if (!free) break;
         this.setBlockCells(b, 0);

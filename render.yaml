@@ -1,19 +1,17 @@
-# Render Blueprint: lets you create the service with one click
-# (New -> Blueprint -> pick your repo). You can also skip this file and
-# create a Web Service by hand with the same build/start commands.
+# lets you set the service up from Render's dashboard: New > Blueprint > pick the repo.
+# you can also make a web service by hand with the same commands.
 services:
   - type: web
     name: sand-sandbox
     runtime: node
-    # "free" spins down after 15 minutes without traffic and clears the world.
-    # Change to "starter" to keep it running all the time.
+    # free spins down after 15 min without traffic and the world is cleared.
+    # switch to starter if you want it always on.
     plan: free
     buildCommand: npm ci
     startCommand: npm start
     healthCheckPath: /health
     autoDeploy: true
     envVars:
-      # Secret for the Alt+Shift+R "reset the world" shortcut.
-      # Render asks you for the value; it is never stored in this file.
+      # secret for the Alt+Shift+R reset, Render asks you for the value
       - key: ADMIN_KEY
         sync: false
