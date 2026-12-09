@@ -12,3 +12,8 @@ services:
     startCommand: npm start
     healthCheckPath: /health
     autoDeploy: true
+    envVars:
+      # Secret for the Alt+Shift+R "reset the world" shortcut.
+      # Render asks you for the value; it is never stored in this file.
+      - key: ADMIN_KEY
+        sync: false

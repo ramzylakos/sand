@@ -19,8 +19,6 @@ const CONCRETE = 4;
 const WIND_DURATION = 30000;   // ms the wind lasts
 const WIND_RAMP_UP = 2000;     // ms to build up to full strength
 const WIND_RAMP_DOWN = 4000;   // ms to die down at the end
-const AUTO_MIN_GAP = 20000;    // ms of calm before the next automatic gust, min
-const AUTO_MAX_GAP = 60000;    // ms of calm before the next automatic gust, max
 
 // Every WIND_DIR_CHECK_INTERVAL ms there's a WIND_DIR_FLIP_CHANCE chance the
 // wind swings around: it dies down, reverses, and builds back up over
@@ -48,15 +46,17 @@ function noise1(x) {
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
 class World {
-  constructor({ cols, rows, block = 2, fallSpeed = 2, maxBlocks = 4000, autoWind = true }, now = 0) {
+  constructor({ cols, rows, block = 2, fallSpeed = 2, maxBlocks = 4000, windEveryMs = 120000 }, now = 0) {
     this.cols = cols;
     this.rows = rows;
     this.block = block;
     this.fallSpeed = fallSpeed;
     this.maxBlocks = maxBlocks;
-    this.autoWind = autoWind;
+    this.windEveryMs = windEveryMs;   // a gust starts this often (0 = no wind)
 
     this.grid = new Uint8Array(cols * rows);   // index = row * cols + col
+    this.topRow = rows;     // no cell above this row is occupied (rows = world is empty); lets us skip empty sky
+    this.stepCount = 0;
 
     this.blocks = [];       // every concrete block: { id, c, r } (top-left cell)
     this.nextBlockId = 1;
@@ -65,13 +65,25 @@ class World {
       active: false,
       start: 0,
       dir: 1,               // +1 = blowing right, -1 = blowing left
-      stopAt: 0,            // when a manual stop finishes fading out (0 = not stopping)
       nextDirCheck: 0,
       turnStart: 0,         // start of an in-progress turn (0 = not turning)
       turnFlipped: false,
       nextAutoAt: 0
     };
     this.windRev = 0;       // bumps whenever something a client displays changes
+    this.scheduleNextWind(now);
+  }
+
+  // Wipe everything: sand, concrete and wind. The gust timer starts over.
+  reset(now) {
+    this.grid.fill(0);
+    this.blocks = [];
+    this.topRow = this.rows;
+    this.wind = {
+      active: false, start: 0, dir: 1, nextDirCheck: 0,
+      turnStart: 0, turnFlipped: false, nextAutoAt: 0
+    };
+    this.windRev++;
     this.scheduleNextWind(now);
   }
 
@@ -90,6 +102,7 @@ class World {
         const idx = r * cols + c;
         if (grid[idx] === CONCRETE) continue;
         grid[idx] = 1 + Math.floor(Math.random() * SAND_SHADES);
+        if (r < this.topRow) this.topRow = r;
       }
     }
   }
@@ -112,6 +125,7 @@ class World {
     const nb = { id: this.nextBlockId++, c, r };
     this.setBlockCells(nb, CONCRETE);
     this.blocks.push(nb);
+    if (r < this.topRow) this.topRow = r;
 
     // Safety valve so the world can't grow without limit: drop the oldest.
     if (this.blocks.length > this.maxBlocks) {
@@ -135,52 +149,35 @@ class World {
 
   // ===================== Wind control =====================
 
-  toggleWind(now) {
-    if (this.wind.active) this.stopWind(now);
-    else this.startWind(now);
-  }
-
   startWind(now) {
     const w = this.wind;
     if (w.active) return;
     w.active = true;
     w.start = now;
-    w.stopAt = 0;
     w.turnStart = 0;
     w.dir = Math.random() < 0.5 ? -1 : 1;
     w.nextDirCheck = now + WIND_DIR_CHECK_INTERVAL;
     this.windRev++;
+    this.scheduleNextWind(now);   // gusts are spaced start-to-start
   }
 
-  // Fade the wind out instead of cutting it off.
-  stopWind(now) {
-    const w = this.wind;
-    if (!w.active || w.stopAt) return;
-    const naturalEnd = w.start + WIND_DURATION;
-    w.stopAt = Math.min(now + WIND_RAMP_DOWN, naturalEnd);
-    this.windRev++;
-  }
-
-  endWind(now) {
+  endWind() {
     const w = this.wind;
     w.active = false;
-    w.stopAt = 0;
     w.turnStart = 0;
     this.windRev++;
-    this.scheduleNextWind(now);
   }
 
   scheduleNextWind(now) {
-    this.wind.nextAutoAt = now + AUTO_MIN_GAP + Math.random() * (AUTO_MAX_GAP - AUTO_MIN_GAP);
+    this.wind.nextAutoAt = this.windEveryMs > 0 ? now + this.windEveryMs : Infinity;
   }
 
-  // What clients need in order to draw the wind button.
+  // What clients need in order to show the wind status.
   windPublic(now) {
     const w = this.wind;
     return {
       active: w.active,
       dir: w.dir,
-      stopping: w.stopAt !== 0,
       remainingMs: w.active ? Math.max(0, WIND_DURATION - (now - w.start)) : 0
     };
   }
@@ -216,29 +213,46 @@ class World {
     const w = this.wind;
     if (!w.active) return 0;
     const t = now - w.start;
-    if (t >= WIND_DURATION || (w.stopAt && now >= w.stopAt)) {
-      this.endWind(now);
+    if (t >= WIND_DURATION) {
+      this.endWind();
       return 0;
     }
     const ramp = Math.min(1, t / WIND_RAMP_UP);
     const fade = Math.min(1, (WIND_DURATION - t) / WIND_RAMP_DOWN);
-    const stopFade = w.stopAt ? Math.max(0, (w.stopAt - now) / WIND_RAMP_DOWN) : 1;
     const turn = this.windTurnFactor(now);
     const gust = 0.6 + 0.4 * noise1(now * 0.0005);
-    return Math.min(ramp, fade, stopFade, turn) * gust;
+    return Math.min(ramp, fade, turn) * gust;
   }
 
   // ===================== Simulation =====================
 
   // Advance the world by one tick (the original sketch ran one per frame).
   step(now) {
-    if (this.autoWind && !this.wind.active && now >= this.wind.nextAutoAt) {
+    if (!this.wind.active && now >= this.wind.nextAutoAt) {
       this.startWind(now);
     }
+    if (++this.stepCount % 30 === 0) this.recomputeTop();
     const strength = this.windStrength(now);
     if (strength > 0) this.windPass(strength);
     this.updateBlocks();
     this.gravityPass();
+  }
+
+  // topRow only ever drifts too high (never too low), so now and then walk it
+  // down past rows that have emptied out.
+  recomputeTop() {
+    const { cols, rows, grid } = this;
+    let j = Math.min(this.topRow, rows);
+    while (j < rows) {
+      const start = j * cols;
+      let any = false;
+      for (let i = 0; i < cols; i++) {
+        if (grid[start + i] !== 0) { any = true; break; }
+      }
+      if (any) break;
+      j++;
+    }
+    this.topRow = j;
   }
 
   windPass(strength) {
@@ -256,7 +270,7 @@ class World {
     const iEnd = dir > 0 ? -1 : cols;
     const iStep = -dir;
 
-    for (let j = 0; j < rows; j++) {
+    for (let j = Math.max(0, this.topRow); j < rows; j++) {
       for (let i = iStart; i !== iEnd; i += iStep) {
         const idx = j * cols + i;
         const state = grid[idx];
@@ -285,6 +299,7 @@ class World {
         if (ci !== i || cj !== j) {
           grid[cj * cols + ci] = state;
           grid[idx] = 0;
+          if (cj < this.topRow) this.topRow = cj;
         }
       }
     }
@@ -293,7 +308,7 @@ class World {
   gravityPass() {
     const { cols, rows, grid } = this;
     // Bottom-up, in place: no second buffer, no lost or duplicated grains.
-    for (let j = rows - 2; j >= 0; j--) {
+    for (let j = rows - 2; j >= Math.max(0, this.topRow); j--) {
       const rowStart = j * cols;
       for (let i = 0; i < cols; i++) {
         const idx = rowStart + i;

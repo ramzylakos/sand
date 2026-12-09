@@ -7,10 +7,49 @@
   <style>
     html, body { margin: 0; padding: 0; background: #6b8fab; overflow: hidden; }
     canvas { display: block; }
+
+    /* Name screen */
+    #join {
+      position: fixed; inset: 0; z-index: 10;
+      display: flex; align-items: center; justify-content: center;
+      background: rgba(31, 45, 58, 0.82);
+      font-family: "Courier New", monospace;
+    }
+    #joinForm {
+      box-sizing: border-box; width: 340px; max-width: calc(100vw - 48px);
+      padding: 24px; background: #e8f1f7; color: #1f2d3a; text-align: center;
+      box-shadow: -4px 0 0 0 #1f2d3a, 4px 0 0 0 #1f2d3a, 0 -4px 0 0 #1f2d3a, 0 4px 0 0 #1f2d3a;
+    }
+    #joinForm h1 { margin: 0 0 18px; font-size: 20px; letter-spacing: 1px; }
+    #joinForm label { display: block; margin-bottom: 6px; font-size: 12px; font-weight: bold; letter-spacing: 1px; }
+    #nameInput {
+      box-sizing: border-box; width: 100%; padding: 10px; margin-bottom: 14px;
+      font: bold 16px "Courier New", monospace; color: #1f2d3a; background: #fff;
+      border: 3px solid #1f2d3a; border-radius: 0; outline: none; text-align: center;
+    }
+    #nameInput:focus { border-color: #1f6fb0; }
+    #joinBtn {
+      width: 100%; padding: 12px; cursor: pointer;
+      font: bold 14px "Courier New", monospace; letter-spacing: 1px; color: #1f2d3a;
+      background: #ffd34e; border: none; border-radius: 0;
+      box-shadow: -3px 0 0 0 #1f2d3a, 3px 0 0 0 #1f2d3a, 0 -3px 0 0 #1f2d3a, 0 3px 0 0 #1f2d3a;
+    }
+    #joinBtn:hover { background: #ffe07d; }
+    #joinStatus { margin: 16px 0 0; font-size: 11px; color: #4a5d6c; min-height: 1em; }
   </style>
   <script src="/vendor/p5/p5.min.js"></script>
   <script src="/socket.io/socket.io.js"></script>
   <script src="/sketch.js"></script>
 </head>
-<body></body>
+<body>
+  <div id="join">
+    <form id="joinForm" autocomplete="off">
+      <h1>SAND SANDBOX</h1>
+      <label for="nameInput">YOUR NAME</label>
+      <input id="nameInput" maxlength="16" placeholder="Guest" spellcheck="false" autocomplete="off">
+      <button type="submit" id="joinBtn">ENTER</button>
+      <p id="joinStatus">Connecting...</p>
+    </form>
+  </div>
+</body>
 </html>
