@@ -1,0 +1,14 @@
+# Render Blueprint: lets you create the service with one click
+# (New -> Blueprint -> pick your repo). You can also skip this file and
+# create a Web Service by hand with the same build/start commands.
+services:
+  - type: web
+    name: sand-sandbox
+    runtime: node
+    # "free" spins down after 15 minutes without traffic and clears the world.
+    # Change to "starter" to keep it running all the time.
+    plan: free
+    buildCommand: npm ci
+    startCommand: npm start
+    healthCheckPath: /health
+    autoDeploy: true
