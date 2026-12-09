@@ -479,7 +479,7 @@ function applyWind(s) {
 function refreshInfo() {
   const count = others.size + (joined ? 1 : 0);
   let html = 'ONLINE: ' + count +
-    '<br>SPACE: DROP AT CURSOR' +
+    '<br>SPACEBAR: DROP AT CURSOR' +
     '<br>PAN: ARROWS / SCROLL / RIGHT-DRAG';
   if (wind.active) {
     const remaining = Math.max(0, wind.remainingMs - (performance.now() - wind.at));
